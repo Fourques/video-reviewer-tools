@@ -4,13 +4,19 @@ const $ = id => document.getElementById(id);
 const clone = value => JSON.parse(JSON.stringify(value));
 const escapeText = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-const time = value => {value = Math.max(0, Number(value)||0);return `${String(Math.floor(value/60)).padStart(2,'0')}:${(value%60).toFixed(2).padStart(5,'0')}`;};
+const time = value => {
+  const centiseconds = Math.round(Math.max(0, Number(value) || 0) * 100);
+  const minutes = Math.floor(centiseconds / 6000);
+  const hours = minutes >= 60 ? `${String(Math.floor(minutes/60)).padStart(2,'0')}:` : '';
+  return `${hours}${String(minutes%60).padStart(2,'0')}:${(centiseconds%6000/100).toFixed(2).padStart(5,'0')}`;
+};
 const keyName = key => ({space:'Space',enter:'Enter',backspace:'⌫',arrowleft:'←',arrowright:'→'}[key] || String(key||'—').toUpperCase());
 const statusName = value => ({pending:'未审核',done:'已完成',review:'待复核'}[value] || value);
 const collator = new Intl.Collator(undefined, {numeric:true});
 const ACTIONS = {play:'播放 / 暂停',loop:'循环',back:'按秒快退',forward:'按秒快进',stepBack:'后退 1 秒',stepForward:'前进 1 秒',previous:'上一视频',next:'下一视频',addSegment:'添加区间',complete:'完成并下一条',undo:'撤销上一步',review:'待复核并下一条'};
 Object.assign(ACTIONS,{settings:'项目设置',organize:'整理文件',search:'搜索视频',rescan:'刷新列表',proxy:'兼容当前视频',proxyAll:'后台兼容全部',fullscreen:'视频全屏',mute:'静音',setStart:'用当前画面设起点',setEnd:'用当前画面设终点',previewSegment:'预览区间',saveView:'保存筛选视图',switchProject:'切换项目',clearLabel:'清除整段标签',previousDevice:'上一设备',nextDevice:'下一设备'});
 const state = {videos:[], config:null, current:null, seq:0, pending:[], draining:false, failed:false, info:null, infoPromise:null, settings:null, keys:null, draftId:null, folderTarget:null, folderMode:'directory', visibleRows:[], rowOffsets:[], personal:{}};
+const eventCaptureGrid = () => state.config?.preset === 'fall_events' && state.config.freeSegments ? 8 : 0;
 
 async function api(path, options={}) {
   const body = options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -126,13 +132,18 @@ function patchAnnotation(changes, advance=false) {
   enqueue({...clone(state.current.annotation),...changes},advance);
 }
 function chooseLabel(id) {
+  if(state.config.clipOnly) {
+    if([...$('segmentLabel').options].some(option=>option.value===id))$('segmentLabel').value=id;
+    renderAnnotation();
+    return;
+  }
   if(state.current?.annotation.segments.length&&state.config.negativeLabels.includes(id)) {notice('已有区间，与负类标签冲突；请确认后删除区间再选择');return;}
   patchAnnotation({label:id,status:state.config.quickSubmit?'done':state.current.annotation.status},state.config.quickSubmit);
 }
 function complete() {
   const annotation=state.current?.annotation;
   if(!annotation) return;
-  if(!annotation.label&&!annotation.segments.length) {notice('请选择标签或添加区间；没有片段不代表无跌倒。无法判断可按 U 待复核。');return;}
+  if(!state.config.clipOnly&&!annotation.label&&!annotation.segments.length) {notice('请选择标签或添加区间；没有片段不代表无跌倒。无法判断可按 U 待复核。');return;}
   patchAnnotation({status:'done'},true);
 }
 function device(video) {
@@ -203,8 +214,15 @@ $('videoList').addEventListener('scroll',()=>requestAnimationFrame(paintList));
 $('videoList').addEventListener('click',event=>{const button=event.target.closest('[data-video]');if(button)selectVideo(button.dataset.video);});
 
 let cursorTimer;
+let playbackSavedAt = 0;
+function savePlaybackPoint() {
+  if(!state.config?.clipOnly || !state.current || !deck.readyToReview || deck.boundary || deck.seeking !== null) return;
+  try { localStorage.setItem(projectKey(`playback.${state.current.id}`), String(deck.player.currentTime)); } catch {}
+}
 function selectVideo(id) {
   const video=state.videos.find(item=>item.id===id);if(!video)return;
+  savePlaybackPoint();
+  state.restorePlayback=state.config.clipOnly;
   state.current=video;state.info=null;state.draftId=null;
   window.cameraRegions?.select(video);
   $('videoName').textContent=video.name;$('videoName').title=video.name;
@@ -227,13 +245,21 @@ function renderAnnotation() {
   const a=state.current?.annotation;
   if(!a)return;
   $('annotationStatus').textContent=statusName(a.status);$('annotationStatus').className=`badge ${a.status}`;
-  $('quickHint').textContent=state.config.quickSubmit?'选择后下一条':'Enter 完成';
-  const keys=effectiveKeys(),query=$('labelSearch').value.toLocaleLowerCase();
+  const clipOnly=state.config.clipOnly;
+  $('labelScope').textContent=clipOnly?'区间标签':'整段视频标签';
+  const keys=effectiveKeys();
+  $('quickHint').textContent=clipOnly?`${keyName(keys.shortcuts.setStart)} 起点 · ${keyName(keys.shortcuts.setEnd)} 终点`:'选择后下一条';
+  if(eventCaptureGrid())$('quickHint').textContent+=' · 8 秒对齐';
+  if(!clipOnly&&!state.config.quickSubmit)$('quickHint').textContent='Enter 完成';
+  $('complete').textContent=clipOnly?'看完原片 →':'完成 →';
+  const query=$('labelSearch').value.toLocaleLowerCase();
   $('labelSearch').hidden=state.config.labels.filter(item=>item.active).length<=8;
-  $('labelButtons').innerHTML=state.config.labels.filter(item=>item.active&&item.name.toLocaleLowerCase().includes(query)).map(item=>`<button class="label-button ${a.label===item.id?'selected':''}" data-label="${item.id}" style="--label-color:${item.color}" title="${escapeText(item.description)}" ${deck&&!deck.readyToReview?'disabled':''}><span>${escapeText(item.name)}</span><kbd>${keyName(keys.labels[item.id])}</kbd></button>`).join('');
+  const selected=clipOnly?$('segmentLabel').value:a.label;
+  $('labelButtons').innerHTML=state.config.labels.filter(item=>item.active&&(!clipOnly||!state.config.negativeLabels.includes(item.id))&&item.name.toLocaleLowerCase().includes(query)).map(item=>`<button class="label-button ${selected===item.id?'selected':''}" data-label="${item.id}" style="--label-color:${item.color}" title="${escapeText(item.description)}" ${deck&&!deck.readyToReview?'disabled':''}><span>${escapeText(item.name)}</span><kbd>${keyName(keys.labels[item.id])}</kbd></button>`).join('');
   $('auxTags').innerHTML=state.config.tags.map(tag=>`<button class="aux-tag ${a.tags.includes(tag)?'active':''}" data-tag="${escapeText(tag)}">${escapeText(tag)}</button>`).join('');
   if(document.activeElement!==$('note'))$('note').value=a.note;
   $('segmentSection').hidden=!state.config.intervals;$('intervalTools').hidden=!state.config.intervals;
+  $('setEnd').hidden=!state.config.freeSegments;
   $('segmentCount').textContent=a.segments.length;
   $('segmentList').innerHTML=a.segments.length?a.segments.map(item=>`<div class="segment-card"><span style="color:${labelColor(item.label)}">${escapeText(labelName(item.label))}</span> · ${time(item.start)}–${time(item.end)}<div class="row"><button data-preview="${item.id}">预览</button><button data-edit="${item.id}">编辑</button><button data-remove="${item.id}">删除</button></div></div>`).join(''):'<p class="hint">Space 添加当前区间</p>';
   $('segmentEnd').readOnly=!state.config.freeSegments;
@@ -267,31 +293,67 @@ async function addSegment() {
   if(!state.info||!(state.info.duration>0)){notice('原视频时长未读到，不能保存区间');return;}
   let start=Number($('segmentStart').value),end=Number($('segmentEnd').value);
   if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||start<0||end>state.info.duration+0.08){notice('请检查区间起止时间');return;}
-  if(state.config.snapKeyframes&&state.info.keyframes.length){const nearest=[...state.info.keyframes].reverse().find(value=>value<=start+1e-6)??0;if(Math.abs(start-nearest)>.02){const length=end-start;start=nearest;end=Math.min(state.info.duration,start+length);notice(`零重编码起点已对齐关键帧：${time(start)}`);}}
+  if(state.config.clipCutMode!=='precise'&&state.config.snapKeyframes&&state.info.keyframes.length){const nearest=[...state.info.keyframes].reverse().find(value=>value<=start+1e-6)??0;if(Math.abs(start-nearest)>.02){const length=end-start;start=nearest;end=Math.min(state.info.duration,start+length);notice(`零重编码起点已对齐关键帧：${time(start)}`);}}
   const segments=clone(state.current.annotation.segments).filter(item=>item.id!==state.draftId);
   if(segments.some(item=>start<item.end-.001&&item.start<end-.001)){notice('区间与已有区间重叠，请调整范围');return;}
   segments.push({id:state.draftId||uid(),start,end,label:$('segmentLabel').value});segments.sort((a,b)=>a.start-b.start);
   const label=state.config.negativeLabels.includes(state.current.annotation.label)?null:state.current.annotation.label;
   patchAnnotation({segments,label});state.draftId=null;$('addSegment').textContent='添加区间';$('segmentStart').value=start;$('segmentEnd').value=end;updateDraft();
+  if(state.config.clipOnly)deck.clearBoundary();
 }
-function seek(delta) {deck.clearBoundary();deck.seek(delta);if(state.config.intervals){$('segmentStart').value=deck.seeking??deck.player.currentTime;updateDraft();}}
+function seek(delta) {deck.clearBoundary();deck.seek(delta);if(state.config.intervals&&!state.config.freeSegments){$('segmentStart').value=deck.seeking??deck.player.currentTime;updateDraft();}}
 
 let deck=new MediaDeck([$ ('videoA'),$('videoB')],api,{
   onFramePreview:active=>{$('rateStatus').textContent=active ? '按所选倍速抽帧预览' : '';},
   onPreferences:(preferences,playing)=>{$('rate').value=String(preferences.rate);$('loop').classList.toggle('active',preferences.loop);$('mute').classList.toggle('active',preferences.muted);$('play').textContent=playing?'Ⅱ 暂停':'▶ 播放';$('autoplay').checked=preferences.autoplay;},
   onLoading:message=>{$('mediaOverlay').hidden=false;$('mediaOverlay').textContent=message;$('mediaOverlay').classList.remove('error');if(state.config)renderAnnotation();},
-  onReady:(id,proxy,duration)=>{if(state.current?.id!==id)return;$('mediaOverlay').hidden=true;$('previewKind').textContent=proxy?'兼容预览 · 导出使用原视频':'原视频预览 · 不改变源文件';state.current.duration=duration;$('clock').textContent=`${time(deck.player.currentTime)} / ${time(duration)}`;renderAnnotation();renderTimeline();},
+  onReady:(id,proxy,duration)=>{
+    if(state.current?.id!==id)return;
+    if(state.restorePlayback) {
+      state.restorePlayback=false;
+      try {
+        const saved=Number(localStorage.getItem(projectKey(`playback.${id}`)));
+        if(saved>0&&saved<duration)deck.seek(saved,true);
+      } catch {}
+    }
+    $('mediaOverlay').hidden=true;$('previewKind').textContent=proxy?'兼容预览 · 导出使用原视频':'原视频预览 · 不改变源文件';state.current.duration=duration;$('clock').textContent=`${time(deck.player.currentTime)} / ${time(duration)}`;renderAnnotation();renderTimeline();
+  },
   onError:message=>{$('mediaOverlay').hidden=false;$('mediaOverlay').textContent=message;$('mediaOverlay').classList.add('error');},
-  onTime:(current,duration)=>{$('clock').textContent=`${time(current)} / ${time(duration)}`;if(duration>0){$('seek').value=100*current/duration;$('playhead').style.left=`${100*current/duration}%`;}}
+  onTime:(current,duration)=>{
+    $('clock').textContent=`${time(current)} / ${time(duration)}`;if(duration>0){$('seek').value=100*current/duration;$('playhead').style.left=`${100*current/duration}%`;}
+    if(state.config?.clipOnly&&Date.now()-playbackSavedAt>=3000){playbackSavedAt=Date.now();savePlaybackPoint();}
+  }
 });
 $('mediaOverlay').onclick=()=>deck.play();$('play').onclick=()=>deck.toggle();$('loop').onclick=()=>deck.set('loop',!deck.preferences.loop);$('mute').onclick=()=>deck.set('muted',!deck.preferences.muted);$('rate').onchange=()=>{deck.set('rate',Number($('rate').value));$('rate').blur();};$('autoplay').onchange=()=>deck.set('autoplay',$('autoplay').checked);
 $('back').onclick=()=>seek(-effectiveKeys().seekSeconds);$('forward').onclick=()=>seek(effectiveKeys().seekSeconds);
 $('seek').oninput=()=>{deck.clearBoundary();deck.seek(Number($('seek').value)*deck.player.duration/100,true);};
 $('previous').onclick=()=>{const next=nextVideo(-1);if(next)selectVideo(next.id);};$('next').onclick=()=>{const next=nextVideo(1);if(next)selectVideo(next.id);};
 $('complete').onclick=complete;$('markReview').onclick=()=>patchAnnotation({status:'review'},true);$('addSegment').onclick=()=>addSegment().catch(error=>notice(error.message));
-$('setStart').onclick=()=>{$('segmentStart').value=deck.player.currentTime;updateDraft();};
+function captureBoundary(edge) {
+  if(!deck.readyToReview)return;
+  let point=deck.player.currentTime;
+  const grid=eventCaptureGrid();
+  if(grid) {
+    const duration=state.info?.duration||deck.player.duration;
+    const lastBoundary=Math.floor(duration/grid)*grid;
+    point=(edge==='start'?Math.floor(point/grid):Math.ceil(point/grid))*grid;
+    if(point>lastBoundary || (edge==='start'&&point===lastBoundary)) {
+      notice('原片剩余不足一个 8 秒窗口，若需保留尾段，请手动填写时间。');
+      return;
+    }
+  }
+  $(edge==='start'?'segmentStart':'segmentEnd').value=Number(point.toFixed(3));
+  updateDraft();
+}
+$('setStart').onclick=()=>captureBoundary('start');
+$('setEnd').onclick=()=>{if(state.config.freeSegments)captureBoundary('end');};
+$('segmentLabel').onchange=renderAnnotation;
 $('segmentStart').onchange=()=>{updateDraft();deck.clearBoundary();deck.seek(Number($('segmentStart').value),true);};$('segmentEnd').onchange=updateDraft;
-$('previewSegment').onclick=()=>deck.preview(Number($('segmentStart').value),Number($('segmentEnd').value));
+$('previewSegment').onclick=()=>{
+  const start=Number($('segmentStart').value),end=Number($('segmentEnd').value);
+  if(!deck.readyToReview||start<0||end<=start||end>deck.player.duration){notice('请先选好有效的起止时间');return;}
+  deck.preview(start,end);
+};
 $('note').onblur=()=>{if(state.current&&$('note').value!==state.current.annotation.note)patchAnnotation({note:$('note').value});};
 $('undo').onclick=async()=>{try{await flush();const result=await post('/api/undo');const video=state.videos.find(item=>item.id===result.id);if(video){video.annotation=result.annotation;selectVideo(video.id);}renderProgress();}catch(error){notice(error.message);}};
 $('retryPreview').onclick=()=>deck.proxy(deck.slot,true);
@@ -390,10 +452,12 @@ async function openSettings(tab='labels') {
 function projectKeys(config) {return {shortcuts:clone(config.shortcuts),labels:Object.fromEntries(config.labels.filter(item=>item.active).map(item=>[item.id,item.key])),seekSeconds:config.seekSeconds};}
 function populateSettings() {
     $('configName').value=state.settings.name;$('configTags').value=state.settings.tags.join(', ');
-    for(const [id,key] of Object.entries({configIntervals:'intervals',configFree:'freeSegments',configSnap:'snapKeyframes',configQuick:'quickSubmit',configFlat:'clipFlat'}))$(id).checked=state.settings[key];
-    for(const [id,key] of Object.entries({configSeconds:'segmentSeconds',configExport:'exportMode',configOutput:'output',configClipOutput:'clipOutput'}))$(id).value=state.settings[key];
+    for(const [id,key] of Object.entries({configIntervals:'intervals',configFree:'freeSegments',configSnap:'snapKeyframes',configQuick:'quickSubmit',configFlat:'clipFlat',configClipOnly:'clipOnly'}))$(id).checked=state.settings[key];
+    for(const [id,key] of Object.entries({configSeconds:'segmentSeconds',configExport:'exportMode',configOutput:'output',configClipOutput:'clipOutput',configCutMode:'clipCutMode'}))$(id).value=state.settings[key];
+    $('configCutMode').onchange();
     $('configInputs').value=state.settings.inputs.join('\n');$('configWhole').value=state.settings.wholeLabels.join(',');$('configNegative').value=state.settings.negativeLabels.join(',');$('configSeek').value=state.keys.seekSeconds;$('deviceRegex').value=state.settings.deviceRegex||'';
 }
+$('configCutMode').onchange=()=>{$('configSnap').disabled=$('configCutMode').value==='precise';};
 function renderLabelEditor() {
   $('labelEditor').innerHTML=state.settings.labels.map((item,index)=>`<div class="label-edit-row" data-index="${index}"><input type="checkbox" data-field="active" ${item.active?'checked':''} aria-label="启用 ${escapeText(item.name)}"><input type="color" data-field="color" value="${item.color}" aria-label="颜色"><div class="name-fields"><input data-field="name" value="${escapeText(item.name)}" aria-label="标签名称"><input data-field="description" value="${escapeText(item.description)}" placeholder="判定说明" aria-label="标签说明"></div><input class="shortcut-key" data-field="key" value="${keyName(item.key===' '? 'space':item.key)}" readonly aria-label="标签快捷键"><input data-field="folder" value="${escapeText(item.folder)}" title="标签 ID：${item.id}" aria-label="输出子目录"><button data-delete="${index}" title="删除未使用标签；已使用标签请停用">×</button></div>`).join('');
   $('destinationEditor').innerHTML=state.settings.labels.map(item=>`<label class="field">${escapeText(item.name)} 的独立目录（空表示默认）<input data-destination="${item.id}" value="${escapeText(state.settings.destinations[item.id]||'')}"></label>`).join('');
@@ -410,8 +474,8 @@ function renderKeyEditor() {
 }
 function readConfig() {
   const config=clone(state.settings);config.name=$('configName').value;config.tags=$('configTags').value.split(/[,，]/).map(item=>item.trim()).filter(Boolean);
-  for(const [id,key] of Object.entries({configIntervals:'intervals',configFree:'freeSegments',configSnap:'snapKeyframes',configQuick:'quickSubmit',configFlat:'clipFlat'}))config[key]=$(id).checked;
-  for(const [id,key] of Object.entries({configSeconds:'segmentSeconds',configExport:'exportMode',configOutput:'output',configClipOutput:'clipOutput'}))config[key]=$(id).value;
+  for(const [id,key] of Object.entries({configIntervals:'intervals',configFree:'freeSegments',configSnap:'snapKeyframes',configQuick:'quickSubmit',configFlat:'clipFlat',configClipOnly:'clipOnly'}))config[key]=$(id).checked;
+  for(const [id,key] of Object.entries({configSeconds:'segmentSeconds',configExport:'exportMode',configOutput:'output',configClipOutput:'clipOutput',configCutMode:'clipCutMode'}))config[key]=$(id).value;
   config.inputs=$('configInputs').value.split('\n').map(item=>item.trim()).filter(Boolean);config.wholeLabels=$('configWhole').value.split(',').map(item=>item.trim()).filter(Boolean);config.negativeLabels=$('configNegative').value.split(',').map(item=>item.trim()).filter(Boolean);
   config.seekSeconds=Number($('configSeek').value);config.shortcuts=clone(state.keys.shortcuts);
   for(const label of config.labels) {if(state.keys.labels[label.id]!==undefined)label.key=state.keys.labels[label.id];}
@@ -460,7 +524,8 @@ function renderExportJob(job) {
   $('exportProgress').value=job.total?100*job.done/job.total:0;
   $('exportMessage').textContent=job.status==='running'?`${job.done}/${job.total} 已处理 · 失败 ${job.failureCount||0} · ${job.name||'准备中'}`:job.message;
   const bytes=job.phaseBytes?` · 本阶段 ${(job.phaseBytes/1048576).toFixed(1)} MB${job.size?` / ${(job.size/1048576).toFixed(1)} MB`:''}`:'';
-  $('exportPhase').textContent=job.status==='running'?`${job.phase||'准备整理'}${bytes} · 已用 ${job.elapsedSeconds||0} 秒${job.idleSeconds>=10?' · 正在等待磁盘/网络响应，请勿重复启动':''}`:'整段文件不转码；移动前校验内容，片段零重编码。';
+  $('exportPhase').textContent=job.status==='running'?`${job.phase||'准备整理'}${bytes} · 已用 ${job.elapsedSeconds||0} 秒${job.idleSeconds>=10?' · 正在等待磁盘/网络响应，请勿重复启动':''}`:'确认后重新检查可继续导出新增区间。';
+  $('exportedClips').hidden=!state.config.intervals || job.status==='running';
   $('exportErrors').textContent=(job.failures||[]).map(item=>`${item.name}\n${item.phase?item.phase+'：':''}${item.error}`).join('\n\n')+(job.failuresTruncated?`\n仅展示前 50 条，共 ${job.failureCount} 条；可下载完整清单。`:'');
   $('downloadExportErrors').hidden=!job.failureCount;$('startExport').disabled=job.status==='running';$('startExport').textContent=job.status==='running'?'整理中…':'重新检查 / 继续';
 }
@@ -468,7 +533,10 @@ async function showExport() {
   clearTimeout(cursorTimer); // Navigation position is not part of the confirmed file plan.
   const view=++exportView;clearTimeout(exportTimer);$('exportHistoryDialog').close();if(!$('exportDialog').open)$('exportDialog').showModal();
   state.exportPlan=null;$('startExport').disabled=true;$('startExport').textContent='准备中…';$('exportCounts').textContent='';$('exportErrors').textContent='';$('downloadExportErrors').hidden=true;$('exportProgress').removeAttribute('value');$('exportMessage').textContent='正在准备计划，等待未保存标签确认…';$('exportPhase').textContent='此窗口可关闭；关闭窗口不会中断已经开始的整理。';
-  $('exportDescription').textContent=(state.config.exportMode==='move'?'确认后移动已完成整段视频；区间导出不删除原视频。':'确认后复制整段视频 / 截取区间；原视频保留。')+` 输出：${state.config.output}（单独绑定目录以项目设置为准）`;
+  $('exportedClips').hidden=!state.config.intervals;
+  $('exportDescription').textContent=state.config.clipOnly
+    ?`只导出已选区间，保留原视频。输出：${state.config.clipOutput}`
+    :(state.config.exportMode==='move'?'确认后移动已完成整段视频；区间导出保留原视频。':'确认后复制整段视频或导出区间；原视频保留。')+` 输出：${state.config.output}`;
   try {
     const job=await api('/api/export-status');if(view!==exportView)return;
     if(job.status==='running'){state.exportRunning=true;renderExportJob(job);pollExport();return;}
@@ -510,12 +578,12 @@ document.addEventListener('keydown',event=>{
   if(!label&&!action)return;if(event.repeat&&!['back','forward','stepBack','stepForward'].includes(action))return;event.preventDefault();
   if(label){chooseLabel(label);return;}
   const actions={play:()=>deck.toggle(),loop:()=>deck.set('loop',!deck.preferences.loop),back:()=>seek(-keys.seekSeconds),forward:()=>seek(keys.seekSeconds),stepBack:()=>seek(-1),stepForward:()=>seek(1),previous:()=>$('previous').click(),next:()=>$('next').click(),addSegment:()=>addSegment().catch(error=>notice(error.message)),complete,undo:()=>$('undo').click(),review:()=>patchAnnotation({status:'review'},true)};
-  Object.assign(actions,{settings:()=>$('settings').click(),organize:()=>$('organize').click(),search:()=>$('search').focus(),rescan:()=>$('rescan').click(),proxy:()=>$('retryPreview').click(),proxyAll:()=>post('/api/proxy-all').then(()=>notice('已开始后台兼容，当前视频优先')).catch(error=>notice(error.message)),fullscreen:()=>$('fullscreen').click(),mute:()=>$('mute').click(),setStart:()=>$('setStart').click(),setEnd:()=>{if(state.config.freeSegments){$('segmentEnd').value=deck.player.currentTime;updateDraft();}},previewSegment:()=>$('previewSegment').click(),saveView:()=>$('saveView').click(),switchProject:()=>$('switchProject').click(),clearLabel:()=>patchAnnotation({label:null,status:'pending'}),previousDevice:()=>moveDevice(-1),nextDevice:()=>moveDevice(1)});
+  Object.assign(actions,{settings:()=>$('settings').click(),organize:()=>$('organize').click(),search:()=>$('search').focus(),rescan:()=>$('rescan').click(),proxy:()=>$('retryPreview').click(),proxyAll:()=>post('/api/proxy-all').then(()=>notice('已开始后台兼容，当前视频优先')).catch(error=>notice(error.message)),fullscreen:()=>$('fullscreen').click(),mute:()=>$('mute').click(),setStart:()=>$('setStart').click(),setEnd:()=>$('setEnd').click(),previewSegment:()=>$('previewSegment').click(),saveView:()=>$('saveView').click(),switchProject:()=>$('switchProject').click(),clearLabel:()=>patchAnnotation({label:null,status:'pending'}),previousDevice:()=>moveDevice(-1),nextDevice:()=>moveDevice(1)});
   actions[action]?.();
 });
 function moveDevice(delta) {const current=device(state.current),devices=[...new Set(ordered().map(device).filter(Boolean))];const index=devices.indexOf(current)+delta;if(index>=0&&index<devices.length){$('search').value=devices[index];renderList();const video=filtered()[0];if(video)selectVideo(video.id);}}
 addEventListener('beforeunload',event=>{if(state.pending.length){event.preventDefault();event.returnValue='';}});
-addEventListener('pagehide',()=>{state.liveStopped=true;clearTimeout(liveTimer);clearTimeout(cursorTimer);if(state.workspace)saveBrowseRemote(state.workspace,true);deck.dispose();});
+addEventListener('pagehide',()=>{savePlaybackPoint();state.liveStopped=true;clearTimeout(liveTimer);clearTimeout(cursorTimer);if(state.workspace)saveBrowseRemote(state.workspace,true);deck.dispose();});
 async function init() {
   const document=await api('/api/project');adopt(document,false);
   try{state.pending=JSON.parse(localStorage.getItem(projectKey('pending'))||'[]');if(!Array.isArray(state.pending))state.pending=[];}catch{state.pending=[];}

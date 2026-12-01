@@ -100,7 +100,7 @@ class LauncherApp:
             raise ValueError("请选择审核功能")
         if mode == "project":
             selected_preset = payload.get("preset", "fall")
-            if selected_preset not in {"fall", "clips", "custom", "bathroom"}:
+            if selected_preset not in {"fall", "clips", "custom", "bathroom", "fall_events"}:
                 raise ValueError("项目模板无效")
             result = {"source": str(source), "mode": "project", "preset": selected_preset,
                       "output_root": str(payload.get("output_root", "")).strip()}

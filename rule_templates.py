@@ -6,7 +6,7 @@ from project_schema import preset, validate
 from project_store import atomic_json, ProjectStore
 
 _LOCK = threading.RLock()
-FIELDS = {"labels", "tags", "intervals", "segmentSeconds", "freeSegments", "exportMode", "clipFlat", "wholeLabels", "negativeLabels", "shortcuts", "seekSeconds", "quickSubmit", "snapKeyframes", "deviceRegex"}
+FIELDS = {"labels", "tags", "intervals", "segmentSeconds", "freeSegments", "exportMode", "clipFlat", "clipOnly", "clipCutMode", "wholeLabels", "negativeLabels", "shortcuts", "seekSeconds", "quickSubmit", "snapKeyframes", "deviceRegex"}
 
 def portable_rules(config):
     if not isinstance(config, dict):

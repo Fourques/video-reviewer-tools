@@ -6,7 +6,7 @@ import math
 import re
 import uuid
 
-VERSION = "2.1.5"
+VERSION = "2.1.6"
 KEYS = {"play": "s", "loop": "w", "back": "a", "forward": "d", "stepBack": "arrowleft", "stepForward": "arrowright", "previous": "[", "next": "]", "addSegment": "space", "complete": "enter", "undo": "backspace", "review": "u"}
 KEYS.update({action: '' for action in ('settings', 'organize', 'search', 'rescan', 'proxy', 'proxyAll', 'fullscreen', 'mute', 'setStart', 'setEnd', 'previewSegment', 'saveView', 'switchProject', 'clearLabel', 'previousDevice', 'nextDevice')})
 
@@ -31,7 +31,16 @@ def preset(name="fall"):
         ])
     if name == "custom":
         labels = [{"id": "label_1", "name": "类别 1", "description": "", "color": "#78a9ef", "key": "j", "folder": "label_1", "active": True}]
-    return {"version": 2, "id": str(uuid.uuid4()), "name": "", "preset": name, "labels": labels, "tags": [], "intervals": name == "clips", "segmentSeconds": 8, "freeSegments": False, "exportMode": "copy" if name == "clips" else ("labels" if name in {"custom", "bathroom"} else "move"), "output": "output", "clipOutput": "output/clips", "clipFlat": True, "wholeLabels": ["no_fall"] if name == "clips" else [], "negativeLabels": ["no_fall"] if name not in {"custom", "bathroom"} else (["no_bathroom_event"] if name == "bathroom" else []), "destinations": {}, "inputs": [], "shortcuts": copy.deepcopy(KEYS), "seekSeconds": 1, "quickSubmit": name != "clips", "snapKeyframes": True, "metadataConfig": {}}
+    config = {"version": 2, "id": str(uuid.uuid4()), "name": "", "preset": name, "labels": labels, "tags": [], "intervals": name == "clips", "segmentSeconds": 8, "freeSegments": False, "exportMode": "copy" if name == "clips" else ("labels" if name in {"custom", "bathroom"} else "move"), "output": "output", "clipOutput": "output/clips", "clipFlat": True, "wholeLabels": ["no_fall"] if name == "clips" else [], "negativeLabels": ["no_fall"] if name not in {"custom", "bathroom"} else (["no_bathroom_event"] if name == "bathroom" else []), "destinations": {}, "inputs": [], "shortcuts": copy.deepcopy(KEYS), "seekSeconds": 1, "quickSubmit": name != "clips", "snapKeyframes": True, "metadataConfig": {}}
+    config.update(clipOnly=False, clipCutMode="keyframe")
+    if name == "fall_events":
+        labels[1].update(name="易误报负例", description="例如坐下、弯腰、轮椅前探")
+        labels[2]["name"] = "护工跌倒"
+        config.update(intervals=True, freeSegments=True, clipOnly=True, clipCutMode="precise",
+                      snapKeyframes=False, exportMode="copy", clipFlat=False, quickSubmit=False,
+                      negativeLabels=[])
+        config["shortcuts"].update(setStart="i", setEnd="o", previewSegment="p")
+    return config
 
 
 def validate(config, previous=None, used=None):
@@ -105,8 +114,13 @@ def validate(config, previous=None, used=None):
             raise ValueError(f"{field} 中有不存在的标签")
     if not isinstance(result.get("inputs", []), list):
         raise ValueError("额外目录必须是列表")
-    for field in ("intervals", "freeSegments", "clipFlat", "quickSubmit", "snapKeyframes"):
+    for field in ("intervals", "freeSegments", "clipFlat", "quickSubmit", "snapKeyframes", "clipOnly"):
         result[field] = bool(result.get(field, False))
+    result.setdefault("clipCutMode", "keyframe")
+    if result["clipCutMode"] not in ("keyframe", "precise"):
+        raise ValueError("请选择区间裁切方式")
+    if result["clipOnly"] and not result["intervals"]:
+        raise ValueError("仅导出区间需要开启区间标注")
     if result.get('deviceRegex'):
         try:
             pattern = re.compile(result['deviceRegex'])

@@ -105,14 +105,15 @@ def choose_in_terminal() -> dict[str, str]:
             break
         print(f"目录不存在：{source}")
     saved = settings["projects"].get(str(source), {})
-    default_choice = {'fall': '1', 'clips': '2', 'custom': '3'}.get(saved.get('preset'), '1')
+    templates = {'1': 'fall', '2': 'clips', '3': 'custom', '4': 'fall_events'}
+    default_choice = next((key for key, value in templates.items() if value == saved.get('preset')), '1')
     while True:
-        value = input(f"新项目模板：1=跌倒分类，2=区间精选，3=通用标注 [{default_choice}]（已有项目恢复保存规则）：").strip()
+        value = input(f"新项目模板：1=跌倒分类，2=区间精选，3=通用标注，4=跌倒事件裁片 [{default_choice}]（已有项目恢复保存规则）：").strip()
         value = value or default_choice
-        if value in {"1", "2", "3"}:
-            template = {'1': 'fall', '2': 'clips', '3': 'custom'}[value]
+        if value in templates:
+            template = templates[value]
             break
-        print("请输入 1、2 或 3。")
+        print("请输入 1、2、3 或 4。")
     defaults = default_outputs(source)
 
     def ask_path(label: str, default: Path) -> str:
@@ -128,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="选择一个项目目录并启动视频人工审核工具（只扫描目录第一层）")
     parser.add_argument("--source", help="包含待审核视频的项目目录；不提供时打开浏览器项目中心")
     parser.add_argument("--mode", choices=("clip", "label", "project"), help="兼容旧参数：clip=区间模板；label=跌倒模板；project=通用项目")
-    parser.add_argument("--preset", choices=("fall", "clips", "custom", "bathroom"), help="新项目模板；已存在项目按保存规则恢复")
+    parser.add_argument("--preset", choices=("fall", "clips", "custom", "bathroom", "fall_events"), help="新项目模板；已存在项目按保存规则恢复")
     parser.add_argument("--output-root", help="新项目输出根目录；默认项目目录/output")
     parser.add_argument("--output", help="8 秒片段输出目录；默认是项目目录/output")
     parser.add_argument("--no-fall-output", help="全程无跌倒输出目录；默认是项目目录/no_fall_output")

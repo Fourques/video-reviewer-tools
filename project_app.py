@@ -9,6 +9,7 @@ import copy
 import csv
 import hashlib
 import heapq
+import io
 import json
 import math
 import os
@@ -325,16 +326,24 @@ class ProjectApp(LabelApp):
     def _scan(self):
         self.input_warnings = []
         roots = [(self.source, None)]
-        roots.extend((self.resolve(value), None) for value in self.config.get("inputs", []))
-        for label in self.config["labels"]:
-            if not self.config["wholeLabels"] or label["id"] in self.config["wholeLabels"]:
-                roots.append((self.destination(label["id"]), label["id"]))
+        explicit_files = {}
+        for value in self.config.get("inputs", []):
+            path = self.resolve(value)
+            if path.suffix.lower() in VIDEO_EXTENSIONS and io_path(path).is_file():
+                stat = io_path(path).stat()
+                explicit_files[self._known_location(path)] = (path, None, stat.st_size, stat.st_mtime_ns)
+            else:
+                roots.append((path, None))
+        if not self.config["clipOnly"]:
+            for label in self.config["labels"]:
+                if not self.config["wholeLabels"] or label["id"] in self.config["wholeLabels"]:
+                    roots.append((self.destination(label["id"]), label["id"]))
         unique = {}
         for path, label in roots:
             # Category assignment wins if an input is itself a category folder.
             if path not in unique or label:
                 unique[path] = label
-        found = []
+        found = list(explicit_files.values())
         self._scan_csv_candidates = []
         for directory, label in unique.items():
             self.report('检索当前目录', len(found), None, str(directory))
@@ -345,8 +354,11 @@ class ProjectApp(LabelApp):
                         if directory == self.source and suffix == '.csv' and not entry.name.startswith('.') and entry.is_file(follow_symlinks=False):
                             self._scan_csv_candidates.append(directory / entry.name)
                         if suffix in VIDEO_EXTENSIONS and entry.is_file(follow_symlinks=False):
+                            path = directory / entry.name
+                            if explicit_files and self._known_location(path) in explicit_files:
+                                continue
                             stat = entry.stat()
-                            found.append((directory / entry.name, label, stat.st_size, stat.st_mtime_ns))
+                            found.append((path, label, stat.st_size, stat.st_mtime_ns))
                             if len(found) % 100 == 0:
                                 self.report("检索当前目录", len(found), None, directory.name)
             except OSError:
@@ -638,7 +650,7 @@ class ProjectApp(LabelApp):
                 value["segments"].sort(key=lambda segment: segment["start"])
             if value["label"] in self.config["negativeLabels"] and value["segments"]:
                 raise ValueError("负类标签不能同时包含已选择片段，请确认后修改")
-            if value["status"] == "done" and not value["label"] and not value["segments"]:
+            if value["status"] == "done" and not self.config["clipOnly"] and not value["label"] and not value["segments"]:
                 raise ValueError("请选择标签或区间；没有选片段不代表无跌倒，可标记待复核")
             value.update(revision=current["revision"] + 1, round=self.state["round"], token=token, updatedAt=time.time())
             history = (self.state["history"] + [{"id": identity, "before": current, "afterRevision": value["revision"]}])[-100:]
@@ -682,13 +694,15 @@ class ProjectApp(LabelApp):
             if not candidate["intervals"] and any(annotation.get("segments") for annotation in self.state["annotations"].values()):
                 raise ValueError("已有区间标注，不能关闭区间功能")
             for location in candidate.get("inputs", []):
-                if not self.resolve(location).is_dir():
-                    raise ValueError(f"额外输入目录不可访问：{location}")
+                path = io_path(self.resolve(location))
+                if not (path.is_dir() or (path.suffix.lower() in VIDEO_EXTENSIONS and path.is_file())):
+                    raise ValueError(f"额外视频或目录不可访问：{location}")
             removed_tags = set(self.config["tags"]) - set(candidate["tags"])
             if any(removed_tags.intersection(annotation.get("tags", [])) for annotation in self.state["annotations"].values()):
                 raise ValueError("已使用的辅助标签不能删除")
             atomic_json(self.config_path, candidate)
             self.config = candidate
+            self.info_cache.clear()
             self.scan()
             return self.document()
 
@@ -702,7 +716,7 @@ class ProjectApp(LabelApp):
             return cached
         duration = ffprobe_duration(path)
         value = {"duration": duration, "fingerprint": fingerprint, "keyframes": []}
-        if self.config["intervals"] and self.config["snapKeyframes"]:
+        if self.config["intervals"] and self.config["snapKeyframes"] and self.config["clipCutMode"] == "keyframe":
             value["keyframes"] = ffprobe_keyframes(path)
         self.info_cache[identity] = value
         return value
@@ -799,17 +813,23 @@ class ProjectApp(LabelApp):
             candidates = [*self.videos, *(self._export_video(identity) for identity in self.state['assets'] if identity not in self.video_by_id)]
             for video in candidates:
                 annotation = self.annotation(video.id)
-                if annotation["status"] != "done":
+                if annotation["status"] != "done" and not (self.config["clipOnly"] and annotation["status"] == "pending" and annotation["segments"]):
                     continue
                 segments = annotation["segments"]
                 for index, segment in enumerate(segments, 1):
-                    name = video.name if len(segments) == 1 else f"{video.path.stem}_{index:04d}{video.path.suffix}"
+                    precise = self.config["clipCutMode"] == "precise"
+                    if precise:
+                        start, end = (round(segment[edge] * 1_000_000) for edge in ("start", "end"))
+                        name = f"{video.path.stem[:44]}__{start}-{end}us_{video.id[:8]}.mp4"
+                    else:
+                        name = video.name if len(segments) == 1 else f"{video.path.stem}_{index:04d}{video.path.suffix}"
                     directory = clip_root
                     if not self.config["clipFlat"]:
                         directory /= label_folders[segment['label']]
-                    items.append({"id": video.id, "kind": "clip", "label": segment["label"], "segment": segment, "destination": str(directory / name)})
+                    items.append({"id": video.id, "kind": "clip", "label": segment["label"], "segment": segment, "destination": str(directory / name),
+                                  **({"cutMode": "precise"} if precise else {})})
                 label = annotation["label"]
-                if label and not segments and (not self.config["wholeLabels"] or label in self.config["wholeLabels"]):
+                if not self.config["clipOnly"] and label and not segments and (not self.config["wholeLabels"] or label in self.config["wholeLabels"]):
                     destination = label_paths[label] / video.name
                     if video.path != destination or video.id not in self.video_by_id:
                         items.append({"id": video.id, "kind": self.config["exportMode"], "label": label, "destination": str(destination)})
@@ -821,7 +841,10 @@ class ProjectApp(LabelApp):
                 item['destinationLocation'] = self._known_location(Path(item['destination']))
                 item['sourceLocation'] = self._known_location(video.path)
                 item['annotationRevision'] = self.annotation(video.id)['revision']
-                signature = json.dumps([item["id"], item["kind"], item["destinationLocation"], item.get("segment"), video.size, self.state['assets'][video.id]['modified']], sort_keys=True)
+                signature_parts = [item["id"], item["kind"], item["destinationLocation"], item.get("segment"), video.size, self.state['assets'][video.id]['modified']]
+                if item.get("cutMode") == "precise":
+                    signature_parts.append("precise")
+                signature = json.dumps(signature_parts, sort_keys=True)
                 item["key"] = hashlib.sha256(signature.encode()).hexdigest()
                 key = str(Path(item["destination"])).casefold()
                 if key in destinations:
@@ -833,9 +856,22 @@ class ProjectApp(LabelApp):
                     continue
                 pending.append(item)
                 counts[item["label"]] = counts.get(item["label"], 0) + 1
-            plan = {"items": pending, 'checks': checks, "counts": counts, "conflicts": conflicts, 'seq': self.state['seq'], "message": f"待整理 {len(pending)} 项，已完成待核验 {len(checks)} 项；预览不读盘，确认后逐项检查实际文件，失败不覆盖。未审核和待复核不整理"}
+            scope = "已保存的区间可导出，待复核的原片暂缓" if self.config["clipOnly"] else "未审核和待复核不整理"
+            plan = {"items": pending, 'checks': checks, "counts": counts, "conflicts": conflicts, 'seq': self.state['seq'], "message": f"待整理 {len(pending)} 项，已完成待核验 {len(checks)} 项；确认后逐项检查实际文件，失败不覆盖。{scope}"}
             self.export_plan_cache = (cache_key, plan)
             return plan
+
+    def exported_clips_csv(self):
+        with self.lock:
+            records = [self.state["operations"][item["key"]] for item in self.export_plan()["checks"] if item["kind"] == "clip"]
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow(["原片", "原片路径", "开始秒", "结束秒", "标签", "导出时长秒", "成品路径", "SHA256"])
+        for record in records:
+            segment = record["segment"]
+            writer.writerow([Path(record["source"]).name, record["source"], segment["start"], segment["end"],
+                             record["label"], record.get("actualDuration", ""), record["destination"], record.get("digest", "")])
+        return buffer.getvalue().encode("utf-8-sig")
 
     def _export_video(self, identity):
         if identity in self.video_by_id:
@@ -928,10 +964,21 @@ class ProjectApp(LabelApp):
 
     def _clip(self, video, item, temporary):
         segment = item["segment"]
-        keyframes = self.video_info(video.id)['keyframes'] or ffprobe_keyframes(io_path(video.path))
-        start = nearest_keyframe_at_or_before(keyframes, segment["start"])
+        precise = item.get("cutMode") == "precise"
+        start = segment["start"]
+        if not precise:
+            keyframes = self.video_info(video.id)['keyframes'] or ffprobe_keyframes(io_path(video.path))
+            start = nearest_keyframe_at_or_before(keyframes, start)
         duration = segment["end"] - segment["start"]
-        result = run_command(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-ss", f"{start:.6f}", "-i", str(io_path(video.path)), "-t", f"{duration:.6f}", "-map", "0", "-c", "copy", "-map_metadata", "0", "-avoid_negative_ts", "make_zero", str(io_path(temporary))])
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-ss", f"{start:.6f}",
+                   "-i", str(io_path(video.path)), "-t", f"{duration:.6f}"]
+        if precise:
+            command += ["-map", "0:V:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-vsync", "vfr",
+                        "-c:a", "aac", "-movflags", "+faststart"]
+        else:
+            command += ["-map", "0", "-c", "copy", "-map_metadata", "0", "-avoid_negative_ts", "make_zero"]
+        result = run_command([*command, str(io_path(temporary))])
         if result.returncode:
             raise RuntimeError(result.stderr.strip()[-1200:] or "截取失败")
         return {"actualStart": start, "requestedStart": segment["start"], "requestedEnd": segment["end"], "actualDuration": ffprobe_duration(io_path(temporary))}
@@ -1038,7 +1085,7 @@ class ProjectApp(LabelApp):
                     temporary = io_path(self._temporary_output(destination, clip=True))
                     record["temporary"] = str(temporary)
                     self._record_operation(item["key"], record)
-                    self._export_progress('零重编码截取')
+                    self._export_progress('按时间裁切' if item.get("cutMode") == "precise" else '零重编码截取')
                     record.update(self._clip(video, item, temporary))
                     if record["actualDuration"] <= 0:
                         raise ValueError("输出片段无法读取，未发布成品")
@@ -1166,6 +1213,15 @@ class ProjectHandler(LabelHandler):
             elif route.path == "/api/export-plan":
                 plan = app.export_plan()
                 self.send_json({**{key: value for key, value in plan.items() if key not in {'items', 'checks'}}, 'itemCount': len(plan['items']), 'checkCount': len(plan['checks'])})
+            elif route.path == "/api/exported-clips.csv":
+                body = app.exported_clips_csv()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="exported-clips.csv"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif route.path == "/api/export-status":
                 self.send_json(app.export_status())
             elif route.path == '/api/export-history':

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from project_app import ProjectApp
 from project_schema import preset, validate
 from project_store import ConflictError, ProjectStore
+from reviewer import run_command
 
 
 class ProjectTests(unittest.TestCase):
@@ -341,6 +343,50 @@ class ProjectTests(unittest.TestCase):
             result = app._clip(app.videos[0], item, self.root / 'temporary.mp4')
         self.assertEqual(result['actualStart'], 5)
         self.assertEqual(command.call_args.args[0][command.call_args.args[0].index('-ss') + 1], '5.000000')
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_fall_events_exports_only_selected_ranges_at_marked_times(self):
+        originals = self.root / "recordings"
+        originals.mkdir()
+        recording = originals / "customer.MOV"
+        result = run_command(["ffmpeg", "-v", "error",
+                              "-f", "lavfi", "-i", "color=red:s=64x64:r=20:d=2.4",
+                              "-f", "lavfi", "-i", "color=blue:s=64x64:r=20:d=3.6",
+                              "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+                              "-c:v", "libx264", "-g", "120", "-sc_threshold", "0", str(recording)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = hashlib.sha256(recording.read_bytes()).hexdigest()
+        (originals / "unassigned.mp4").write_bytes(b"outside this part")
+
+        app = self.app(preset="fall_events")
+        app.configure({"seq": app.state["seq"], "config": {"inputs": [str(recording)]}})
+        self.assertNotIn("unassigned.mp4", [video.name for video in app.videos])
+        video = next(video for video in app.videos if video.name == recording.name)
+        self.save(app, video, segments=[{"id": "fall", "start": 2.45, "end": 4.15, "label": "fall"},
+                                        {"id": "negative", "start": 0.3, "end": 1.4, "label": "no_fall"}])
+        self.save(app, next(v for v in app.videos if v.name == "one.mp4"), label="no_fall", status="done")
+        self.save(app, next(v for v in app.videos if v.name == "two.mp4"), status="done")
+        plan = app.export_plan()
+        self.assertEqual(plan["counts"], {"fall": 1, "no_fall": 1})
+        self.assertTrue(all(item["kind"] == "clip" for item in plan["items"]))
+        app._export(plan["items"])
+        self.assertEqual(app.export_job["succeeded"], 2, app.export_job)
+        clips = app.export_plan()["checks"]
+        self.assertEqual(len(clips), 2)
+        positive = next(item for item in clips if item["label"] == "fall")
+        receipt = app.state["operations"][positive["key"]]
+        self.assertEqual(receipt["actualStart"], 2.45)
+        self.assertAlmostEqual(receipt["actualDuration"], 1.70, delta=0.05)
+        self.assertEqual(Path(positive["destination"]).parent.name, "fall")
+        pixel = run_command(["ffmpeg", "-v", "error", "-i", positive["destination"], "-frames:v", "1",
+                             "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", str(self.root / "pixel.rgb")])
+        self.assertEqual(pixel.returncode, 0, pixel.stderr)
+        red, _, blue = (self.root / "pixel.rgb").read_bytes()
+        self.assertGreater(blue, red + 100)
+        csv = app.exported_clips_csv().decode("utf-8-sig")
+        self.assertIn("2.45,4.15,fall", csv)
+        self.assertIn("0.3,1.4,no_fall", csv)
+        self.assertEqual(hashlib.sha256(recording.read_bytes()).hexdigest(), before)
 
 
 class StoreTests(unittest.TestCase):
